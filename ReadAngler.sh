@@ -7,42 +7,59 @@
 #SBATCH --error=read_angler_%A_%a.err
 
 # ---------------------------------------------------------------------------
-# read_angler.sh
+# ReadAngler.sh
 #
 # Extract FASTQ records whose headers are present in a FASTA alignment.
+#
+# Always requires paired-end reads: -1 (R1, forward reads) and -2 (R2,
+# reverse reads). If reads were also merged before alignment (e.g. with
+# FLASH or BBMerge), provide the merged file with -m. When -m is given,
+# three output files are produced: R1 extracted, R2 extracted, and merged
+# extracted. Without -m, only R1 and R2 outputs are produced.
 #
 # Matching is STRICT by default: only read IDs that appear in the FASTA are
 # pulled, so R1 and R2 outputs are NOT guaranteed to be in sync.
 #
-# With -k (pair rescue), matching is done on the FRAGMENT key (the header with
-# the trailing _1 / _2 read-number stripped). Any fragment matched by either
-# mate is pulled from both FASTQs, so R1 and R2 are equal in size and in sync.
+# With -k (pair rescue), matching is done on the FRAGMENT key (the header
+# with the trailing _1 / _2 read-number stripped). Any fragment matched by
+# either mate is pulled from both FASTQs, so R1 and R2 are equal in size
+# and in sync.
 #
 # Read-pair assignment is taken from the read-number field of the AVITI /
-# bases2fastq header (e.g. ...:0526_1:N:0:IDX+IDX -> R1). If no such field is
-# found, all IDs are treated as single-end.
+# bases2fastq header (e.g. ...:0526_1:N:0:IDX+IDX -> R1). If no such field
+# is found, all IDs are treated as single-end.
 #
 # Requires: seqkit (>=2.0), GNU coreutils, awk
 #
-# Usage (single sample):
-#   sbatch read_angler.sh -f aln.fasta -1 sample_R1.fastq.gz \
-#       [-2 sample_R2.fastq.gz] -o out_dir
-#     (-2 is optional; if omitted the mate is auto-detected from the -1
-#      filename, and the run falls back to single-end if none is found)
+# Usage:
+#   sbatch ReadAngler.sh -f aln.fasta \
+#       -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz \
+#       [-m sample_merged.fastq.gz] -o out_dir
 #
 # Usage (batch / array over many samples):
 #   sbatch --array=0-$((N-1)) read_angler.sh \
-#       -F fasta_dir -Q fastq_dir -o out_dir
-#     Samples are matched by the FASTA basename (minus extension and any
-#     trailing suffix given with -x) against FASTQ files in -Q.
-#     Without --array, batch mode loops over every sample serially.
+#       -B /path/to/BeeGees_output/[batch] \
+#       -V /path/to/BeeGees_[batch]_validated_barcodes.fasta \
+#       -k -o out_dir
+#   Derives all FASTA and FASTQ paths automatically from the validated barcodes
+#   file. Header suffixes in the validated file determine the source directory:
+#     (none)          -> concat_mode/alignment/
+#     _merge          -> merge_mode/alignment/
+#     _fcleaner       -> concat_mode/fasta_cleaner/.../filter_pass_seqs/
+#     _fcleaner_merge -> merge_mode/fasta_cleaner/.../filter_pass_seqs/
+#   R1/R2 always from: concat_mode/trimmed_data/{sample}/
+#   Merged FASTQ auto-added for _merge and _fcleaner_merge samples from:
+#   merge_mode/trimmed_data/{sample}/
 #
 # Options:
 #   -f FILE   input FASTA alignment (single-sample mode)
-#   -1 FILE   input R1 FASTQ(.gz) (single-sample mode)
-#   -2 FILE   input R2 FASTQ(.gz) (optional)
-#   -F DIR    directory of FASTA alignments (batch mode)
-#   -Q DIR    directory of FASTQ files (batch mode)
+#   -1 FILE   R1 (forward) FASTQ(.gz) [required]
+#   -2 FILE   R2 (reverse) FASTQ(.gz) [required]
+#   -m FILE   merged FASTQ(.gz) — reads merged before alignment (e.g. FLASH
+#             output) [optional]; when provided, SE/unassigned IDs from the
+#             alignment are extracted from this file rather than from R1
+#   -V FILE   validated barcodes FASTA; used with -B (auto batch mode)
+#   -B DIR    plate root directory (auto batch mode); requires -V. 
 #   -x STR    suffix to strip from FASTA basename to get sample name
 #             (e.g. -x '_aligned') [default: none]
 #   -o DIR    output directory [default: ./extracted_reads]
@@ -58,8 +75,8 @@
 
 set -euo pipefail
 
-FASTA=""; R1=""; R2=""
-FASTA_DIR=""; FASTQ_DIR=""; SAMPLE_SUFFIX=""
+FASTA=""; R1=""; R2=""; MERGED=""
+VALIDATED=""; PLATE_ROOT=""; SAMPLE_SUFFIX=""
 OUTDIR="./extracted_reads"
 THREADS="${SLURM_CPUS_PER_TASK:-4}"
 CONDA_ENV="read_qc"
@@ -69,13 +86,14 @@ VERBOSE=0
 
 usage() { sed -n '/^# ----/,/^# ----$/p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-while getopts "f:1:2:F:Q:x:o:t:e:kivh" opt; do
+while getopts "f:1:2:m:V:B:x:o:t:e:kivh" opt; do
     case "$opt" in
         f) FASTA="$OPTARG" ;;
         1) R1="$OPTARG" ;;
         2) R2="$OPTARG" ;;
-        F) FASTA_DIR="$OPTARG" ;;
-        Q) FASTQ_DIR="$OPTARG" ;;
+        m) MERGED="$OPTARG" ;;
+        V) VALIDATED="$OPTARG" ;;
+        B) PLATE_ROOT="$OPTARG" ;;
         x) SAMPLE_SUFFIX="$OPTARG" ;;
         o) OUTDIR="$OPTARG" ;;
         t) THREADS="$OPTARG" ;;
@@ -109,13 +127,15 @@ command -v seqkit >/dev/null 2>&1 || die "seqkit not found in PATH (use -e to ac
 
 # --- mode resolution -------------------------------------------------------
 MODE=""
-if [[ -n "$FASTA" || -n "$R1" ]]; then
-    [[ -n "$FASTA" && -n "$R1" ]] || die "single-sample mode needs both -f and -1"
-    [[ -n "$FASTA_DIR" || -n "$FASTQ_DIR" ]] && die "-f/-1 cannot be combined with -F/-Q"
+if [[ -n "$FASTA" || -n "$R1" || -n "$R2" ]]; then
+    [[ -n "$FASTA" ]] || die "single-sample mode needs -f (FASTA alignment)"
+    [[ -n "$R1" ]]    || die "single-sample mode needs -1 (R1 forward reads)"
+    [[ -n "$R2" ]]    || die "single-sample mode needs -2 (R2 reverse reads)"
     MODE="single"
-elif [[ -n "$FASTA_DIR" || -n "$FASTQ_DIR" ]]; then
-    [[ -n "$FASTA_DIR" && -n "$FASTQ_DIR" ]] || die "batch mode needs both -F and -Q"
-    MODE="batch"
+elif [[ -n "$PLATE_ROOT" ]]; then
+    [[ -n "$VALIDATED" ]] || die "auto batch mode (-B) requires -V (validated barcodes file)"
+    [[ -d "$PLATE_ROOT" ]] || die "plate root directory not found: $PLATE_ROOT"
+    MODE="auto_batch"
 else
     usage 1
 fi
@@ -135,23 +155,9 @@ AWK_FRAG='function frag(id,   a, n, i, key) {
     return key
 }'
 
-# Find the R2 partner of an R1 filename. Returns empty string if none exists.
-find_mate() {
-    local r1="$1" dir base cand
-    dir="$(dirname "$r1")"; base="$(basename "$r1")"
-    for pat in '_R1_:_R2_' '_R1.:_R2.' '.R1.:.R2.' '_R1_001:_R2_001' '_1.:_2.' '_r1_:_r2_' '_r1.:_r2.'; do
-        local from="${pat%%:*}" to="${pat##*:}"
-        if [[ "$base" == *"$from"* ]]; then
-            cand="$dir/${base/$from/$to}"
-            [[ -f "$cand" ]] && { printf '%s' "$cand"; return 0; }
-        fi
-    done
-    printf ''
-}
-
 # Pull IDs from a FASTA and split them into R1 / R2 / unpaired lists.
 # The read-number field is the 4th-from-last colon-delimited field of the
-# bases2fastq header (â€¦:0526_1:N:0:IDX+IDX). Duplicate IDs are collapsed.
+# bases2fastq header (...:0526_1:N:0:IDX+IDX). Duplicate IDs are collapsed.
 split_ids() {
     local fasta="$1" prefix="$2"
     local all="${prefix}.all.ids"
@@ -181,10 +187,10 @@ split_ids() {
     fi
 }
 
-# Pair rescue. Collapse the alignment IDs to 'fragment keys', then scan the real
-# headers of each FASTQ and keep every header whose fragment key was matched.
-# This gives exact full-header ID lists for seqkit grep without having to guess
-# what an absent mate's header looked like.
+# Pair rescue. Collapse the alignment IDs to 'fragment keys', then scan the
+# real headers of each FASTQ and keep every header whose fragment key was
+# matched. This gives exact full-header ID lists for seqkit grep without
+# having to guess what an absent mate's header looked like.
 rescue_ids() {
     local prefix="$1" r1="$2" r2="$3"
     local keys="${prefix}.frag.keys"
@@ -258,7 +264,7 @@ extract() {
     found=$(seqkit stats -T "$out" | awk 'NR==2 {print $4}')
     log "$label: wrote $found record(s) -> $out"
     if [[ "$found" -ne "$wanted" ]]; then
-        warn "$label: $wanted ID(s) requested but $found record(s) found â€” check that the FASTA headers came from this FASTQ (and were not renamed by the aligner)"
+        warn "$label: $wanted ID(s) requested but $found record(s) found — check that the FASTA headers came from this FASTQ (and were not renamed by the aligner)"
     fi
 
     [[ "$VERBOSE" -eq 1 ]] && log_headers "$out" "$label"
@@ -266,48 +272,73 @@ extract() {
 }
 
 process_sample() {
-    local sample="$1" fasta="$2" r1="$3" r2="$4"
+    local sample="$1" fasta="$2" r1="$3" r2="$4" merged_fq="${5:-}"
     local prefix="$OUTDIR/${sample}.ids"
 
     log "=== $sample ==="
     [[ -f "$fasta" ]] || die "$sample: FASTA not found: $fasta"
     [[ -f "$r1" ]]    || die "$sample: R1 FASTQ not found: $r1"
+    [[ -f "$r2" ]]    || die "$sample: R2 FASTQ not found: $r2"
 
     split_ids "$fasta" "$prefix"
     log "$sample: $(wc -l < "${prefix}.R1.ids") R1 / $(wc -l < "${prefix}.R2.ids") R2 / $(wc -l < "${prefix}.SE.ids") unassigned (no read-number field) ID(s) in alignment"
     [[ "$VERBOSE" -eq 1 ]] && status_table "$prefix"
 
+    # When a merged file is provided, merged reads inherit the _1 suffix and
+    # land in R1.ids alongside genuine R1 reads. Identify them BEFORE pair
+    # rescue so they are not discarded (rescue scans R1/R2 FASTQs where merged
+    # reads are absent). Query all.ids against the merged file directly.
+    : > "${prefix}.merged.ids"
+    if [[ -n "$merged_fq" && -f "$merged_fq" ]]; then
+        seqkit grep -n -f "${prefix}.all.ids" -j "$THREADS" "$merged_fq" 2>/dev/null \
+            | seqkit seq -n -j "$THREADS" \
+            | LC_ALL=C sort -u > "${prefix}.merged.ids"
+        local n_merged
+        n_merged=$(wc -l < "${prefix}.merged.ids")
+        log "$sample: $n_merged ID(s) found in merged file — removing from R1.ids before rescue"
+        if [[ "$n_merged" -gt 0 ]]; then
+            # Remove merged IDs from R1.ids so rescue only sees genuine R1 reads
+            comm -23 <(LC_ALL=C sort "${prefix}.R1.ids") "${prefix}.merged.ids" \
+                > "${prefix}.R1.ids.tmp"
+            mv "${prefix}.R1.ids.tmp" "${prefix}.R1.ids"
+            log "$sample: $(wc -l < "${prefix}.R1.ids") genuine R1 ID(s) remaining after split"
+        fi
+    fi
+
     if [[ "$KEEP_PAIRS" -eq 1 ]]; then
         if [[ -s "${prefix}.SE.ids" ]]; then
             warn "$sample: -k has no effect on unpaired/single-end IDs"
         fi
-        if [[ -z "$r2" || ! -f "$r2" ]]; then
-            warn "$sample: -k requested but no R2 FASTQ found â€” falling back to strict"
-        else
-            rescue_ids "$prefix" "$r1" "$r2"
-            local n1 n2
-            n1=$(wc -l < "${prefix}.R1.ids"); n2=$(wc -l < "${prefix}.R2.ids")
-            log "$sample: after rescue, $n1 R1 / $n2 R2 ID(s)"
-            [[ "$n1" -eq "$n2" ]] || warn "$sample: rescued R1 ($n1) and R2 ($n2) counts differ â€” some mates are missing from the FASTQ files themselves"
-        fi
+        rescue_ids "$prefix" "$r1" "$r2"
+        local n1 n2
+        n1=$(wc -l < "${prefix}.R1.ids"); n2=$(wc -l < "${prefix}.R2.ids")
+        log "$sample: after rescue, $n1 R1 / $n2 R2 ID(s)"
+        [[ "$n1" -eq "$n2" ]] || warn "$sample: rescued R1 ($n1) and R2 ($n2) counts differ — some mates are missing from the FASTQ files themselves"
     fi
 
-    if [[ -s "${prefix}.SE.ids" ]]; then
-        extract "$r1" "${prefix}.SE.ids" "$OUTDIR/${sample}.extracted.fastq.gz" "$sample SE"
+    # Merged reads
+    if [[ -s "${prefix}.merged.ids" ]]; then
+        extract "$merged_fq" "${prefix}.merged.ids" "$OUTDIR/${sample}_merged.extracted.fastq.gz" "$sample merged"
     fi
+
+    # SE / unassigned IDs (no _1/_2 field at all)
+    if [[ -s "${prefix}.SE.ids" ]]; then
+        extract "$r1" "${prefix}.SE.ids" "$OUTDIR/${sample}_SE.extracted.fastq.gz" "$sample SE"
+        warn "$sample: SE IDs (no read-number field) extracted from R1"
+    fi
+
+    # R1 (forward) reads
     if [[ -s "${prefix}.R1.ids" ]]; then
         extract "$r1" "${prefix}.R1.ids" "$OUTDIR/${sample}_R1.extracted.fastq.gz" "$sample R1"
     fi
+
+    # R2 (reverse) reads
     if [[ -s "${prefix}.R2.ids" ]]; then
-        if [[ -n "$r2" && -f "$r2" ]]; then
-            extract "$r2" "${prefix}.R2.ids" "$OUTDIR/${sample}_R2.extracted.fastq.gz" "$sample R2"
-        else
-            warn "$sample: alignment contains R2 IDs but no R2 FASTQ was found â€” skipping"
-        fi
+        extract "$r2" "${prefix}.R2.ids" "$OUTDIR/${sample}_R2.extracted.fastq.gz" "$sample R2"
     fi
 
     if [[ "$KEEP_IDS" -eq 0 ]]; then
-        rm -f "${prefix}".all.ids "${prefix}".R1.ids "${prefix}".R2.ids "${prefix}".SE.ids "${prefix}".frag.keys
+        rm -f "${prefix}".all.ids "${prefix}".R1.ids "${prefix}".R2.ids "${prefix}".SE.ids "${prefix}".merged.ids "${prefix}".frag.keys
     fi
 }
 
@@ -315,45 +346,81 @@ process_sample() {
 log "seqkit: $(seqkit version 2>&1 | head -1); threads: $THREADS; mode: $MODE; pair rescue: $([[ "$KEEP_PAIRS" -eq 1 ]] && echo on || echo off)"
 
 if [[ "$MODE" == "single" ]]; then
-    if [[ -z "$R2" ]]; then
-        R2="$(find_mate "$R1")"
-        [[ -n "$R2" ]] && log "auto-detected mate: $R2" || log "no mate found â€” treating input as single-end"
-    fi
     sample="$(basename "$FASTA")"; sample="${sample%.gz}"
     sample="${sample%.*}"; sample="${sample%$SAMPLE_SUFFIX}"
-    process_sample "$sample" "$FASTA" "$R1" "$R2"
-else
-    mapfile -t FASTAS < <(find "$FASTA_DIR" -maxdepth 1 -type f \
-        \( -name '*.fa' -o -name '*.fas' -o -name '*.fasta' -o -name '*.fna' \
-           -o -name '*.fa.gz' -o -name '*.fas.gz' -o -name '*.fasta.gz' \) | LC_ALL=C sort)
-    [[ "${#FASTAS[@]}" -gt 0 ]] || die "no FASTA files found in $FASTA_DIR"
-    log "found ${#FASTAS[@]} FASTA file(s) in $FASTA_DIR"
+    process_sample "$sample" "$FASTA" "$R1" "$R2" "$MERGED"
+elif [[ "$MODE" == "auto_batch" ]]; then
+    [[ -f "$VALIDATED" ]] || die "validated barcodes file not found: $VALIDATED"
+
+    declare -a AUTO_FASTAS AUTO_R1S AUTO_R2S AUTO_MERGED AUTO_SAMPLES
+
+    while IFS= read -r header; do
+        [[ -z "$header" ]] && continue
+
+        # Determine suffix type and strip to get base name
+        if   [[ "$header" == *_fcleaner_merge ]]; then
+            stype="fcleaner_merge"; base="${header%_fcleaner_merge}"
+        elif [[ "$header" == *_fcleaner ]]; then
+            stype="fcleaner";       base="${header%_fcleaner}"
+        elif [[ "$header" == *_merge ]]; then
+            stype="merge";          base="${header%_merge}"
+        else
+            stype="none";           base="$header"
+        fi
+
+        # Sample ID is the prefix before _r_ (e.g. UK001-A02)
+        sampleid="${base%%_r_*}"
+
+        # Determine FASTA directory and filename
+        case "$stype" in
+            none)
+                fasta_dir="$PLATE_ROOT/03_barcode_recovery/concat_mode/alignment"
+                fasta_name="$(echo "$base" | sed 's/_\([A-Z][A-Z0-9]*-[A-Z][0-9]*\)$/_align_\1/').fas"
+                ;;
+            merge)
+                fasta_dir="$PLATE_ROOT/03_barcode_recovery/merge_mode/alignment"
+                fasta_name="$(echo "$base" | sed 's/_\([A-Z][A-Z0-9]*-[A-Z][0-9]*\)$/_align_\1/').fas"
+                ;;
+            fcleaner)
+                fasta_dir="$PLATE_ROOT/03_barcode_recovery/concat_mode/fasta_cleaner/05_cleaned_consensus/filter_pass_seqs"
+                fasta_name="${base}_cleaned.fasta"
+                ;;
+            fcleaner_merge)
+                fasta_dir="$PLATE_ROOT/03_barcode_recovery/merge_mode/fasta_cleaner/05_cleaned_consensus/filter_pass_seqs"
+                fasta_name="${base}_cleaned.fasta"
+                ;;
+        esac
+
+        fa="$fasta_dir/$fasta_name"
+        r1="$PLATE_ROOT/01_preprocessing/concat_mode/trimmed_data/${sampleid}/${sampleid}_R1_trimmed.fastq.gz"
+        r2="$PLATE_ROOT/01_preprocessing/concat_mode/trimmed_data/${sampleid}/${sampleid}_R2_trimmed.fastq.gz"
+
+        # Merged FASTQ only for merge-mode samples
+        merged_fq=""
+        if [[ "$stype" == "merge" || "$stype" == "fcleaner_merge" ]]; then
+            merged_fq="$PLATE_ROOT/01_preprocessing/merge_mode/trimmed_data/${sampleid}/${sampleid}_merged_clean.fastq"
+        fi
+
+        AUTO_FASTAS+=("$fa")
+        AUTO_R1S+=("$r1")
+        AUTO_R2S+=("$r2")
+        AUTO_MERGED+=("$merged_fq")
+        AUTO_SAMPLES+=("$sampleid")
+
+    done < <(grep "^>" "$VALIDATED" | sed 's/^>//' | awk '{print $1}')
+
+    log "auto batch: ${#AUTO_FASTAS[@]} sample(s) derived from $VALIDATED"
 
     if [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
         idx="$SLURM_ARRAY_TASK_ID"
-        [[ "$idx" -lt "${#FASTAS[@]}" ]] || die "array index $idx exceeds sample count ${#FASTAS[@]}"
-        TARGETS=("${FASTAS[$idx]}")
+        [[ "$idx" -lt "${#AUTO_FASTAS[@]}" ]] || die "array index $idx exceeds sample count ${#AUTO_FASTAS[@]}"
+        process_sample "${AUTO_SAMPLES[$idx]}" "${AUTO_FASTAS[$idx]}" "${AUTO_R1S[$idx]}" "${AUTO_R2S[$idx]}" "${AUTO_MERGED[$idx]}"
     else
-        TARGETS=("${FASTAS[@]}")
-        warn "not a SLURM array job â€” processing all ${#FASTAS[@]} sample(s) serially"
+        warn "not a SLURM array job — processing all ${#AUTO_FASTAS[@]} sample(s) serially"
+        for i in "${!AUTO_FASTAS[@]}"; do
+            process_sample "${AUTO_SAMPLES[$i]}" "${AUTO_FASTAS[$i]}" "${AUTO_R1S[$i]}" "${AUTO_R2S[$i]}" "${AUTO_MERGED[$i]}"
+        done
     fi
-
-    for fa in "${TARGETS[@]}"; do
-        sample="$(basename "$fa")"; sample="${sample%.gz}"
-        sample="${sample%.*}"; sample="${sample%$SAMPLE_SUFFIX}"
-
-        mapfile -t hits < <(find "$FASTQ_DIR" -maxdepth 1 -type f \
-            \( -name "${sample}*_R1*.f*q*" -o -name "${sample}*_1.f*q*" \) | LC_ALL=C sort)
-        if [[ "${#hits[@]}" -eq 0 ]]; then
-            mapfile -t hits < <(find "$FASTQ_DIR" -maxdepth 1 -type f -name "${sample}*.f*q*" | LC_ALL=C sort)
-        fi
-        [[ "${#hits[@]}" -gt 0 ]] || { warn "$sample: no FASTQ found in $FASTQ_DIR â€” skipping"; continue; }
-        [[ "${#hits[@]}" -gt 1 ]] && warn "$sample: multiple R1 candidates, using ${hits[0]}"
-
-        r1="${hits[0]}"
-        r2="$(find_mate "$r1")"
-        process_sample "$sample" "$fa" "$r1" "$r2"
-    done
 fi
 
 log "done. outputs in $OUTDIR"
